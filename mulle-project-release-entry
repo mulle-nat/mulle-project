@@ -19,6 +19,7 @@ print_flags()
    echo "   -m          : suppress output if there is only a patch change"
    echo "   -p <date>   : use date as previous release date instead of tag"
    echo "   -b <marker> : put marker around major change fields"
+   echo "   --previous-release-tag : use the newest numeric tag (by date) that is not the current version as previous release"
    ##
    ## ADD YOUR FLAGS DESCRIPTIONS HERE
    ##
@@ -264,9 +265,76 @@ run()
 }
 
 
+#
+# Last release is the newest numeric tag (by committerdate) that is not the
+# current version. This asks git directly, so it works after "latest" and the
+# version tag already point at the new release.
+#
+run_with_previous_release_tag()
+{
+   log_entry run_with_previous_release_tag "$@"
+
+   local suppress="$1"
+   local boldmarker="$2"
+
+   local version
+   local tag
+
+   version="`mulle-project-version -s`"
+   if [ -z "${version}" ]
+   then
+      fail "No project version found in \"${PWD#${MULLE_USER_PWD}/}\""
+   fi
+
+   tag="`rexekutor git tag --sort=-committerdate \
+         | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
+         | grep -vxF "${version}" \
+         | head -1`"
+
+   log_setting "version:        ${version}"
+   log_setting "tag:            ${tag}"
+
+   if [ "${suppress}" = 'YES' -o ! -z "${boldmarker}" ]
+   then
+      case "${version};${tag}" in
+         *\.*\.*\;*\.*\.*)
+            include "version"
+
+            r_get_version_major "${version}"
+            local v_major="${RVAL}"
+            r_get_version_minor "${version}"
+            local v_minor="${RVAL}"
+
+            r_get_version_major "${tag}"
+            local t_major="${RVAL}"
+            r_get_version_minor "${tag}"
+            local t_minor="${RVAL}"
+
+            if [ "${v_major}" = "${t_major}" -a "${v_minor}" = "${t_minor}" ]
+            then
+               if [ "${suppress}" = 'YES' ]
+               then
+                  log_fluff "Just a patch version change in \"${PWD#${MULLE_USER_PWD}/}\", skipping"
+                  return
+               fi
+               boldmarker=""
+            elif [ "${v_major}" != "${t_major}" ]
+            then
+               boldmarker="${OPTION_BOLD_MARKER}"
+            else
+               boldmarker=""
+            fi
+         ;;
+      esac
+   fi
+   emit_line "${version}" "${tag}" "${boldmarker}"
+}
+
+
 main()
 {
    local OPTION_PREVIOUS_RELEASE_DATE
+   local OPTION_PREVIOUS_RELEASE_TAG
    local OPTION_SUPPRESS_ONLY_PATCH_CHANGES
    local OPTION_BOLD_MARKER
    local OPTION_BORING_DISTANCE=256
@@ -321,6 +389,10 @@ main()
             OPTION_PREVIOUS_RELEASE_DATE="$1"
          ;;
 
+         --previous-release-tag)
+            OPTION_PREVIOUS_RELEASE_TAG='YES'
+         ;;
+
          -*)
             usage "Unknown flag \"$1\""
          ;;
@@ -334,6 +406,13 @@ main()
    done
 
    options_setup_trace "${MULLE_TRACE}" && set -x
+
+   if [ ! -z "${OPTION_PREVIOUS_RELEASE_TAG}" ]
+   then
+      run_with_previous_release_tag "${OPTION_SUPPRESS_ONLY_PATCH_CHANGES}" \
+                                    "${OPTION_BOLD_MARKER}"
+      return $?
+   fi
 
    if [ -z "${OPTION_PREVIOUS_RELEASE_DATE}" ]
    then
