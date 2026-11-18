@@ -361,7 +361,7 @@ main()
    then
       # but its not a big problem
       log_verbose "Assumed extensions directory \"${extensions_dir}\" not present"
-      return 2
+      return 0
    fi
 
    local tag="${OPTION_TAG}"

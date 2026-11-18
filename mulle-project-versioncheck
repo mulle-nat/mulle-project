@@ -323,6 +323,16 @@ main()
    local stashdir
 
    stashdir="`rexekutor mulle-sde environment get --output-eval MULLE_SOURCETREE_STASH_DIR`"
+   #
+   # --output-eval leaves variables inherited from the local environment
+   # (like HOME) symbolic, e.g. "$HOME/.mulle/...". Expand them here,
+   # otherwise the directory check below fails even though it exists.
+   #
+   case "${stashdir}" in
+      *'$'*)
+         stashdir="`eval echo \"${stashdir}\"`"
+      ;;
+   esac
    stashdir="${stashdir:-${MULLE_SOURCETREE_STASH_DIRNAME:-stash}}"
 
    if [ ! -d "${stashdir}" ]

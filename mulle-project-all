@@ -211,11 +211,11 @@ log_title()
 
       case "${MULLE_UNAME}" in 
          darwin)      
-            printf "%b%b%s%s%b\n" "\033[1;106m" "${C_BOLD}" "$s" "${spaces:0:${len}}" "${C_RESET}"
+            printf "%b%b%s%s%b\n" "\033[1;106m" "${C_BOLD}" "$s" "${spaces:0:${len}}" "${C_RESET_ALL:-\033[0m}"
          ;;
 
          *)
-            printf "%b%b%s%s%b\n" "\033[0;44m" "${C_BOLD}" "$s" "${spaces:0:${len}}" "${C_RESET}"
+            printf "%b%b%s%s%b\n" "\033[0;44m" "${C_BOLD}" "$s" "${spaces:0:${len}}" "${C_RESET_ALL:-\033[0m}"
          ;;
       esac
    else

@@ -660,14 +660,22 @@ write_version()
 
       if [ ! -z "${VERSIONFILE}" ]
       then
-         # Skip project::version::set for CMakeLists.txt with empty VERSIONNAME
-         # It will be handled by emit_patched_cmakelists_txt
-         if [ "${VERSIONFILE}" != "CMakeLists.txt" -o ! -z "${VERSIONNAME}" ]
+         if [ ! -f "${VERSIONFILE}" ]
          then
-            project::version::set "${VERSION}" \
-                                  "${VERSIONFILE}" \
-                                  "${VERSIONNAME}" \
-                                  "${VERSIONCUSTOM}" || exit 1
+            # The version was found elsewhere (usually via the CMakeLists.txt
+            # fallback), so there is nothing to write here. Failing would abort
+            # after the version was already bumped.
+            log_verbose "Versionfile \"${VERSIONFILE}\" not present, skipping"
+         else
+            # Skip project::version::set for CMakeLists.txt with empty VERSIONNAME
+            # It will be handled by emit_patched_cmakelists_txt
+            if [ "${VERSIONFILE}" != "CMakeLists.txt" -o ! -z "${VERSIONNAME}" ]
+            then
+               project::version::set "${VERSION}" \
+                                     "${VERSIONFILE}" \
+                                     "${VERSIONNAME}" \
+                                     "${VERSIONCUSTOM}" || exit 1
+            fi
          fi
       fi
    fi
