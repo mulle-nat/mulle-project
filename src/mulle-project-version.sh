@@ -442,6 +442,47 @@ project::version::get_major_minor_patch_custom()
 }
 
 
+#   r_compat_tag "${version}"
+#
+#   Derive the consumer-facing compatibility channel tag (the "epoch") from a
+#   version. This mirrors the MAX boundary rule of mulle-project-versioncheck,
+#   so that the tag a consumer pins and the tag a producer moves agree:
+#
+#      0.x.y  -> latest-0.x     (for 0.x, the minor is part of the epoch)
+#      a.b.c  -> latest-a       (for a != 0, the major alone)
+#
+#   Returns the tag in RVAL. Returns 1 (leaving RVAL empty) if the version is
+#   not of the form major.minor[.patch].
+#
+project::version::r_compat_tag()
+{
+   log_entry "project::version::r_compat_tag" "$@"
+
+   local version="$1"
+   local major
+   local minor
+
+   major="${version%%.*}"
+   minor="${version#*.}"
+   minor="${minor%%.*}"
+
+   case "${major}" in
+      ""|*[!0-9]*)
+         RVAL=""
+         return 1
+      ;;
+   esac
+
+   if [ "${major}" -eq 0 ]
+   then
+      RVAL="latest-${major}.${minor}"
+   else
+      RVAL="latest-${major}"
+   fi
+   return 0
+}
+
+
 project::version::set()
 {
    log_entry "project::version::set" "$@"

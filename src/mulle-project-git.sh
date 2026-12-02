@@ -361,6 +361,9 @@ project::git::_parse_params()
    forcepush="$1"
    [ $# -ne 0 ] && shift
 
+   compatag="$1"
+   [ $# -ne 0 ] && shift
+
    case "${tag}" in
       -*)
          fail "Invalid tag \"${tag}\""
@@ -392,6 +395,7 @@ project::git::_verify_main()
    local github
    local latesttag
    local forcepush
+   local compatag
 
    project::git::_parse_params "$@"
 
@@ -481,6 +485,7 @@ project::git::_commit_main()
    local github
    local latesttag
    local forcepush
+   local compatag
 
    project::git::_parse_params "$@"
 
@@ -543,6 +548,16 @@ project::git::_commit_main()
       exekutor git tag "${latesttag}"         || ${return_or_continue_if_dry_run} 1
    fi
 
+   # the compat channel tag (latest-<epoch>) always moves with latest
+   if [ ! -z "${compatag}" ]
+   then
+      log_info "Untag \"${dstbranch}\" with \"${compatag}\""
+      project::git::untag "${compatag}"
+
+      log_info "Tag \"${dstbranch}\" with \"${compatag}\""
+      exekutor git tag "${compatag}"          || ${return_or_continue_if_dry_run} 1
+   fi
+
    log_info "Push \"${dstbranch}\" with tags to \"${origin}\""
    exekutor git push ${gitpushflags} "${origin}" "${dstbranch}" || ${return_or_continue_if_dry_run} 1
    if [ ! -z "${tag}" ]
@@ -552,6 +567,10 @@ project::git::_commit_main()
    if [ ! -z "${latesttag}" ]
    then
       exekutor git push ${gitpushflags}  "${origin}" "${latesttag}" || ${return_or_continue_if_dry_run} 1
+   fi
+   if [ ! -z "${compatag}" ]
+   then
+      exekutor git push ${gitpushflags}  "${origin}" "${compatag}" || ${return_or_continue_if_dry_run} 1
    fi
 
    if [ "${have_github}" = 'YES' ]
@@ -566,6 +585,10 @@ project::git::_commit_main()
       if [ ! -z "${latesttag}" ]
       then
          exekutor git push ${gitpushflags} "${github}" "${latesttag}" || ${return_or_continue_if_dry_run} 1
+      fi
+      if [ ! -z "${compatag}" ]
+      then
+         exekutor git push ${gitpushflags} "${github}" "${compatag}" || ${return_or_continue_if_dry_run} 1
       fi
    fi
 }

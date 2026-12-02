@@ -974,6 +974,7 @@ main()
    local OPTION_VERSION_SET
 
    local COMMAND=""
+   local OPTION_PRINT_COMPAT_TAG='NO'
    local directory
 
    if [ -f ".mulle/etc/project/.first_patch" ]
@@ -1061,6 +1062,10 @@ main()
          --print-latest-tag)
             project::git::last_tag
             exit $?
+         ;;
+
+         --print-compat-tag)
+            OPTION_PRINT_COMPAT_TAG='YES'
          ;;
 
          --first-patch-zero)
@@ -1361,6 +1366,13 @@ main()
    include "project::git"
 
    get_version
+
+   if [ "${OPTION_PRINT_COMPAT_TAG}" = 'YES' ]
+   then
+      project::version::r_compat_tag "${VERSION}" || exit 1
+      printf "%s\n" "${RVAL}"
+      return 0
+   fi
 
    if [ "${OPTION_STATUS}" = 'YES' ]
    then

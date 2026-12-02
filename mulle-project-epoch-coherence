@@ -1,0 +1,435 @@
+#! /usr/bin/env bash
+#
+# mulle-project-epoch-coherence (v0.1)
+#
+# Check that the "latest-<epoch>" compatibility tags of a release set are
+# coherent. Run this MANUALLY after versions have been set for a release (or
+# any time). It is a report, not a build step.
+#
+# An "epoch" is the compatibility line derived from a version exactly the way
+# mulle-project-versioncheck derives its MAX boundary:
+#
+#     major == 0  ->  latest-<major>.<minor>     (0.10.2  -> latest-0.10)
+#     major != 0  ->  latest-<major>             (3.10.1  -> latest-3)
+#
+# Within an epoch patch/minor releases are backward compatible. A change of
+# epoch is the breaking event and is exactly what a dependent must adopt
+# deliberately. Dependencies therefore pin "latest-<epoch>", never bare
+# "latest".
+#
+# Checks (local, always):
+#   E001  a consumer pins "latest-<E>" but the dependency's current version
+#         lives in a DIFFERENT epoch (dependency broke; consumer not adopted)
+#   W001  a mulle-org tar dependency still defaults to bare "latest"
+#         (migration leftover; bare "latest" is not a compat channel)
+#
+# Checks (--remote):
+#   E002  "latest" and "latest-<epoch>" exist but point to different commits
+#         (the billboard and the channel have drifted apart)
+#   E003  a dependency is pinned to "latest-<E>" but the tag does not exist on
+#         the remote
+#   W002  this repository has no "latest-<epoch>" tag on the remote yet
+#         (never released under the new scheme, or a backfill is missing)
+#
+# Exit: 0 coherent, 1 incoherent, 2 usage error. Warnings only fail with
+#       --strict.
+#
+set -u
+
+MULLE_EPOCH_COHERENCE_VERSION="0.1.0"
+
+LISTFILE=""
+ROOT=""
+REMOTE_NAME="origin"
+DO_REMOTE="NO"
+STRICT="NO"
+SILENT="NO"
+VERBOSE="NO"
+DO_LIST="NO"
+ORGS=()
+EXACT_REPOS=()
+
+ERRORS=0
+WARNINGS=0
+
+# ---------------------------------------------------------------- utilities
+
+usage()
+{
+   cat >&2 <<EOF
+Usage:
+   mulle-project-epoch-coherence [flags]
+
+   Report whether the latest-<epoch> compatibility tags of a release set are
+   coherent.
+
+Flags:
+   -r, --repos <file>   : release list, one "org/repo" per line (REPOS.release)
+   -R, --root <dir>     : workspace root the paths are relative to
+   --repo <org/repo>    : only check this repo (repeatable). Dependencies are
+                          always resolved against the FULL release set.
+   --org <name>         : only check repos under this org (repeatable, e.g.
+                          --org mulle-c). Dependencies are always resolved
+                          against the FULL release set regardless.
+   --remote             : also query the remotes (git ls-remote, slow)
+   --remote-name <name> : remote to query (default: origin)
+   --strict             : warnings also cause a non-zero exit
+   --list               : just print repo / version / epoch-tag, then exit
+   -s, --silent         : no normal output
+   -v, --verbose        : more output
+   -h, --help           : this text
+
+Findings:
+   E001  consumer pins an epoch that the dependency has left
+   E002  latest and latest-<epoch> point at different commits (--remote)
+   E003  pinned latest-<epoch> tag does not exist on the remote (--remote)
+   W001  mulle-org tar dependency still defaults to bare "latest"
+   W002  no latest-<epoch> tag on the remote yet (--remote)
+EOF
+   exit 2
+}
+
+c_red()    { [ "${SILENT}" = YES ] || printf '\033[31m%s\033[0m' "$1"; }
+c_yellow() { [ "${SILENT}" = YES ] || printf '\033[33m%s\033[0m' "$1"; }
+c_green()  { [ "${SILENT}" = YES ] || printf '\033[32m%s\033[0m' "$1"; }
+
+info() { [ "${SILENT}" = YES ] || printf '%s\n' "$*"; }
+verb() { [ "${VERBOSE}" = YES ] || return 0; [ "${SILENT}" = YES ] || printf '%s\n' "$*"; }
+
+note_error()
+{
+   ERRORS=$(( ERRORS + 1 ))
+   [ "${SILENT}" = YES ] || printf '%s %s\n' "$(c_red 'E')" "$*"
+}
+
+note_warning()
+{
+   WARNINGS=$(( WARNINGS + 1 ))
+   [ "${SILENT}" = YES ] || printf '%s %s\n' "$(c_yellow 'W')" "$*"
+}
+
+# compat_tag <X.Y.Z> -> latest-X.Y | latest-X
+compat_tag()
+{
+   local v="$1" maj min
+   maj="${v%%.*}"
+   min="${v#*.}"
+   min="${min%%.*}"
+   if [ "${maj}" = "0" ]
+   then
+      printf 'latest-%s.%s' "${maj}" "${min}"
+   else
+      printf 'latest-%s' "${maj}"
+   fi
+}
+
+# read_version <dir> -> version or empty
+read_version()
+{
+   local dir="$1" v=""
+   if [ -f "${dir}/CMakeLists.txt" ]
+   then
+      v="$(sed -n 's/^[[:space:]]*project([[:space:]]*[^)]*VERSION[[:space:]]*\([0-9][0-9.]*\).*/\1/p' \
+              "${dir}/CMakeLists.txt" | head -1)"
+   fi
+   if [ -z "${v}" -a -f "${dir}/clib.json" ]
+   then
+      v="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' \
+              "${dir}/clib.json" | head -1)"
+   fi
+   printf '%s' "${v}"
+}
+
+# org_repo_from_url <url-field> -> "org/repo" or empty
+org_repo_from_url()
+{
+   local url="$1" rest
+   case "${url}" in
+      *github.com/*/*)
+         rest="${url#*github.com/}"
+         printf '%s/%s' "${rest%%/*}" \
+                "$( printf '%s' "${rest#*/}" | sed -e 's|/.*||' -e 's|\.git$||' -e 's|}.*||' )"
+      ;;
+      *clib:*/*@*)
+         rest="${url#*clib:}"
+         printf '%s/%s' "${rest%%/*}" "${rest#*/}" | sed 's/@.*//'
+      ;;
+      *)
+         printf ''
+      ;;
+   esac
+}
+
+is_mulle_org()
+{
+   case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+      mulle*) return 0 ;;
+      *)      return 1 ;;
+   esac
+}
+
+# repo_selected <org/repo> : respect --repo / --org filters (empty = everything)
+repo_selected()
+{
+   local rel="$1" r o
+   if [ "${#EXACT_REPOS[@]}" -ne 0 ]
+   then
+      for r in "${EXACT_REPOS[@]}"
+      do
+         [ "${rel}" = "${r}" ] && return 0
+      done
+      return 1
+   fi
+   [ "${#ORGS[@]}" -eq 0 ] && return 0
+   for o in "${ORGS[@]}"
+   do
+      case "${rel}" in
+         "${o}"/*) return 0 ;;
+      esac
+   done
+   return 1
+}
+
+# tag_default <raw-tag-field> -> the default, or empty if there is none
+tag_default()
+{
+   local raw="$1"
+   case "${raw}" in
+      *':-'*'}')
+         raw="${raw#*:-}"
+         printf '%s' "${raw%\}}"
+      ;;
+      '${'*'}')
+         printf ''
+      ;;
+      *)
+         printf '%s' "${raw}"
+      ;;
+   esac
+}
+
+# ---------------------------------------------------------------- main
+
+parse_args()
+{
+   while [ $# -ne 0 ]
+   do
+      case "$1" in
+         -r|--repos)      [ $# -eq 1 ] && usage; LISTFILE="$2"; shift ;;
+         -R|--root)       [ $# -eq 1 ] && usage; ROOT="$2"; shift ;;
+         --repo)          [ $# -eq 1 ] && usage; EXACT_REPOS+=("$2"); shift ;;
+         --org)           [ $# -eq 1 ] && usage; ORGS+=("$2"); shift ;;
+         --remote)        DO_REMOTE="YES" ;;
+         --remote-name)   [ $# -eq 1 ] && usage; REMOTE_NAME="$2"; shift ;;
+         --strict)        STRICT="YES" ;;
+         --list)          DO_LIST="YES" ;;
+         -s|--silent)     SILENT="YES" ;;
+         -v|--verbose)    VERBOSE="YES" ;;
+         -h|--help)       usage ;;
+         *)               usage ;;
+      esac
+      shift
+   done
+
+   if [ -z "${LISTFILE}" ]
+   then
+      LISTFILE="REPOS.release"
+   fi
+   if [ ! -f "${LISTFILE}" ]
+   then
+      usage
+   fi
+   if [ -z "${ROOT}" ]
+   then
+      ROOT="$(cd "$(dirname "${LISTFILE}")" && pwd)"
+   fi
+   case "${ROOT}" in
+      /*) ;;
+      *)  ROOT="$(cd "${ROOT}" && pwd)" ;;
+   esac
+}
+
+read_list()
+{
+   local line
+   REPOS=()
+   while IFS= read -r line
+   do
+      line="${line%%#*}"
+      line="$(printf '%s' "${line}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+      [ -z "${line}" ] && continue
+      line="${line%%[[:space:]]*}"
+      REPOS+=("${line}")
+   done < "${LISTFILE}"
+}
+
+main()
+{
+   parse_args "$@"
+   read_list
+
+   declare -A VERSION EPOCHTAG
+   local rel dir v
+
+   # ---- pass 1: version + epoch-tag of every repo in the set
+   for rel in "${REPOS[@]}"
+   do
+      dir="${ROOT}/${rel}"
+      if [ ! -d "${dir}" ]
+      then
+         verb "skip (missing dir): ${rel}"
+         continue
+      fi
+      v="$(read_version "${dir}")"
+      if [ -z "${v}" ]
+      then
+         repo_selected "${rel}" && note_warning "no version found for ${rel}"
+         continue
+      fi
+      VERSION["${rel}"]="${v}"
+      EPOCHTAG["${rel}"]="$(compat_tag "${v}")"
+   done
+
+   if [ "${DO_LIST}" = "YES" ]
+   then
+      for rel in "${REPOS[@]}"
+      do
+         [ -n "${VERSION[${rel}]:-}" ] || continue
+         repo_selected "${rel}" || continue
+         printf '%-48s %-10s %s\n' "${rel}" "${VERSION[${rel}]}" "${EPOCHTAG[${rel}]}"
+      done
+      return 0
+   fi
+
+   info "release set : ${LISTFILE} (${#VERSION[@]} versioned repos)"
+   info "root        : ${ROOT}"
+   info ""
+
+   # ---- pass 2: local config coherence
+   local cfg line f2 f5 f7 def depkey deptag
+   local pinned_repos=() pinned_keys=() pinned_tags=()
+
+   for rel in "${REPOS[@]}"
+   do
+      repo_selected "${rel}" || continue
+      cfg="${ROOT}/${rel}/.mulle/etc/sourcetree/config"
+      [ -f "${cfg}" ] || continue
+
+      while IFS= read -r line
+      do
+         case "${line}" in
+            ''|'#'*) continue ;;
+         esac
+         # fields: 1 address, 2 nodetype, 5 url, 7 tag
+         f2="$(printf '%s' "${line}" | cut -d';' -f2)"
+         f5="$(printf '%s' "${line}" | cut -d';' -f5)"
+         f7="$(printf '%s' "${line}" | cut -d';' -f7)"
+
+         case "${f2}" in
+            *NODETYPE:-clib*) continue ;;   # amalgamation constituents: skipped
+         esac
+
+         def="$(tag_default "${f7}")"
+         depkey="$(org_repo_from_url "${f5}")"
+         [ -z "${depkey}" ] && continue
+
+         case "${def}" in
+            latest)
+               if is_mulle_org "${depkey%%/*}"
+               then
+                  note_warning "W001 ${rel}: ${depkey} still defaults to bare 'latest' (should be ${EPOCHTAG[${depkey}]:-latest-<epoch>})"
+               fi
+            ;;
+            latest-[0-9]*)
+               if [ -n "${EPOCHTAG[${depkey}]:-}" ]
+               then
+                  deptag="${EPOCHTAG[${depkey}]}"
+                  if [ "${deptag}" != "${def}" ]
+                  then
+                     note_error "E001 ${rel}: pins ${depkey}@${def} but ${depkey} is now ${VERSION[${depkey}]} (${deptag})"
+                  fi
+               else
+                  verb "unknown epoch for ${depkey} (not in release set)"
+               fi
+               if [ "${DO_REMOTE}" = "YES" ]
+               then
+                  pinned_repos+=("${rel}")
+                  pinned_keys+=("${depkey}")
+                  pinned_tags+=("${def}")
+               fi
+            ;;
+         esac
+      done < "${cfg}"
+   done
+
+   # ---- pass 3: remote tag coherence
+   if [ "${DO_REMOTE}" = "YES" ]
+   then
+      info ""
+      info "remote check (${REMOTE_NAME}) ..."
+      local shas l name sha latest_sha epoch_sha
+      for rel in "${REPOS[@]}"
+      do
+         repo_selected "${rel}" || continue
+         [ -n "${EPOCHTAG[${rel}]:-}" ] || continue
+         dir="${ROOT}/${rel}"
+         [ -d "${dir}/.git" ] || continue
+
+         latest_sha=""
+         epoch_sha=""
+         while IFS= read -r l
+         do
+            sha="$(printf '%s' "${l}" | cut -f1)"
+            name="$(printf '%s' "${l}" | cut -f2)"
+            case "${name}" in
+               "refs/tags/latest")       latest_sha="${sha}" ;;
+               "refs/tags/${EPOCHTAG[${rel}]}") epoch_sha="${sha}" ;;
+            esac
+         done < <(git -C "${dir}" ls-remote --tags --refs "${REMOTE_NAME}" \
+                     'refs/tags/latest' "refs/tags/${EPOCHTAG[${rel}]}" 2>/dev/null)
+
+         if [ -z "${epoch_sha}" ]
+         then
+            note_warning "W002 ${rel}: no ${EPOCHTAG[${rel}]} tag on ${REMOTE_NAME}"
+         elif [ -n "${latest_sha}" -a "${latest_sha}" != "${epoch_sha}" ]
+         then
+            note_error "E002 ${rel}: 'latest' and '${EPOCHTAG[${rel}]}' point at different commits"
+         fi
+      done
+
+      # pinned dependency tags must exist on the dependency remote
+      local i depdir
+      for i in "${!pinned_keys[@]}"
+      do
+         depkey="${pinned_keys[${i}]}"
+         depdir="${ROOT}/${depkey}"
+         [ -d "${depdir}/.git" ] || continue
+         if ! git -C "${depdir}" ls-remote --tags --refs "${REMOTE_NAME}" \
+                 "refs/tags/${pinned_tags[${i}]}" 2>/dev/null | grep -q .
+         then
+            note_error "E003 ${pinned_repos[${i}]}: pins ${depkey}@${pinned_tags[${i}]}, but that tag is not on ${depkey}'s remote"
+         fi
+      done
+   fi
+
+   # ---- summary
+   info ""
+   if [ "${ERRORS}" -eq 0 -a "${WARNINGS}" -eq 0 ]
+   then
+      info "$(c_green 'coherent.') no findings."
+      return 0
+   fi
+   info "findings: ${ERRORS} error(s), ${WARNINGS} warning(s)"
+
+   if [ "${ERRORS}" -ne 0 ]
+   then
+      return 1
+   fi
+   if [ "${STRICT}" = "YES" -a "${WARNINGS}" -ne 0 ]
+   then
+      return 1
+   fi
+   return 0
+}
+
+main "$@"

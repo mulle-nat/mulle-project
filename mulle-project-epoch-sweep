@@ -1,0 +1,415 @@
+#! /usr/bin/env bash
+#
+# mulle-project-epoch-sweep (v0.1)
+#
+# Migration / reconciliation: keep a release set on the "latest-<epoch>"
+# compatibility channel.
+#
+#   * sourcetree configs:   ${FOO_TAG:-latest}     ->  ${FOO_TAG:-latest-<epoch>}
+#   * and any stale pin:    ${FOO_TAG:-latest-0.9} ->  ${FOO_TAG:-latest-0.10}
+#     (the dependency's CURRENT version defines the only correct epoch)
+#   * optionally backfill the matching latest-<epoch> git tag (from "latest")
+#
+# The second form is what a release needs: when a dependency crosses an epoch
+# boundary, its in-release consumers are repinned to the new epoch. A patch
+# bump does not change the epoch, so ordinary patch releases change nothing.
+#
+# It never touches:
+#   * clib constituents (nodetype clib, empty tag)        -- vendored copies
+#   * branch deps, non-mulle deps, explicit tags          -- not our channel
+#   * latest-prerelease / non-numeric channels            -- dev channel
+#
+# The epoch of a dependency is taken from the dependency's CURRENT version in
+# the local workspace ("resolve once"); the epoch/tag derivation matches
+# mulle-project-versioncheck:
+#
+#     major == 0  ->  latest-<major>.<minor>     (0.10.2  -> latest-0.10)
+#     major != 0  ->  latest-<major>             (3.10.1  -> latest-3)
+#
+# Dry-run by default. Nothing is written or tagged unless --write / --backfill-tags.
+#
+set -u
+
+MULLE_EPOCH_SWEEP_VERSION="0.1.0"
+
+LISTFILE=""
+ROOT=""
+DO_WRITE="NO"
+DO_BACKFILL="NO"
+DO_PUSH="NO"
+REMOTE_NAME="origin"
+SILENT="NO"
+VERBOSE="NO"
+ORGS=()
+EXACT_REPOS=()
+
+CHANGED_FILES=0
+CHANGED_LINES=0
+BACKFILLED=0
+PUSHED=0
+SKIPPED=0
+THIRDPARTY=0
+
+usage()
+{
+   cat >&2 <<EOF
+Usage:
+   mulle-project-epoch-sweep [flags]
+
+   Migrate sourcetree configs from bare 'latest' defaults to latest-<epoch>,
+   repin stale latest-<epoch> pins to the dependency's current epoch, and
+   optionally backfill the latest-<epoch> git tags.
+
+Flags:
+   -r, --repos <file>    : release list, one "org/repo" per line (REPOS.release)
+   -R, --root <dir>      : workspace root the paths are relative to
+   --repo <org/repo>     : only process this repo (repeatable). Dependencies are
+                           always resolved against the FULL release set.
+   --org <name>          : only process repos under this org (repeatable, e.g.
+                           --org mulle-c). Dependency epochs are always taken
+                           from the FULL release set regardless.
+   --write               : actually rewrite the configs (default: dry run)
+   --backfill-tags       : create latest-<epoch> tags from the current 'latest'
+   --push                : with --backfill-tags, push them (OFF by default;
+                           nothing is ever pushed unless you pass this)
+   --remote-name <name>  : remote to inspect/push (default: origin)
+   -s, --silent          : no normal output
+   -v, --verbose         : more output
+   -h, --help            : this text
+EOF
+   exit 2
+}
+
+info() { [ "${SILENT}" = YES ] || printf '%s\n' "$*"; }
+verb() { [ "${VERBOSE}" = YES ] || return 0; [ "${SILENT}" = YES ] || printf '%s\n' "$*"; }
+
+compat_tag()
+{
+   local v="$1" maj min
+   maj="${v%%.*}"
+   min="${v#*.}"
+   min="${min%%.*}"
+   if [ "${maj}" = "0" ]
+   then
+      printf 'latest-%s.%s' "${maj}" "${min}"
+   else
+      printf 'latest-%s' "${maj}"
+   fi
+}
+
+read_version()
+{
+   local dir="$1" v=""
+   if [ -f "${dir}/CMakeLists.txt" ]
+   then
+      v="$(sed -n 's/^[[:space:]]*project([[:space:]]*[^)]*VERSION[[:space:]]*\([0-9][0-9.]*\).*/\1/p' \
+              "${dir}/CMakeLists.txt" | head -1)"
+   fi
+   if [ -z "${v}" -a -f "${dir}/clib.json" ]
+   then
+      v="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' \
+              "${dir}/clib.json" | head -1)"
+   fi
+   printf '%s' "${v}"
+}
+
+is_mulle_org()
+{
+   case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+      mulle*) return 0 ;;
+      *)      return 1 ;;
+   esac
+}
+
+# repo_selected <org/repo> : respect --repo / --org filters (empty = everything)
+repo_selected()
+{
+   local rel="$1" r o
+   if [ "${#EXACT_REPOS[@]}" -ne 0 ]
+   then
+      for r in "${EXACT_REPOS[@]}"
+      do
+         [ "${rel}" = "${r}" ] && return 0
+      done
+      return 1
+   fi
+   [ "${#ORGS[@]}" -eq 0 ] && return 0
+   for o in "${ORGS[@]}"
+   do
+      case "${rel}" in
+         "${o}"/*) return 0 ;;
+      esac
+   done
+   return 1
+}
+
+# tag_default <raw-tag-field> -> the default, or empty if there is none
+tag_default()
+{
+   local raw="$1"
+   case "${raw}" in
+      *':-'*'}')
+         raw="${raw#*:-}"
+         printf '%s' "${raw%\}}"
+      ;;
+      '${'*'}')
+         printf ''
+      ;;
+      *)
+         printf '%s' "${raw}"
+      ;;
+   esac
+}
+
+parse_args()
+{
+   while [ $# -ne 0 ]
+   do
+      case "$1" in
+         -r|--repos)     [ $# -eq 1 ] && usage; LISTFILE="$2"; shift ;;
+         -R|--root)      [ $# -eq 1 ] && usage; ROOT="$2"; shift ;;
+         --repo)         [ $# -eq 1 ] && usage; EXACT_REPOS+=("$2"); shift ;;
+         --org)          [ $# -eq 1 ] && usage; ORGS+=("$2"); shift ;;
+         --write)        DO_WRITE="YES" ;;
+         --backfill-tags) DO_BACKFILL="YES" ;;
+         --push)         DO_PUSH="YES" ;;
+         --remote-name)  [ $# -eq 1 ] && usage; REMOTE_NAME="$2"; shift ;;
+         -s|--silent)    SILENT="YES" ;;
+         -v|--verbose)   VERBOSE="YES" ;;
+         -h|--help)      usage ;;
+         *)              usage ;;
+      esac
+      shift
+   done
+
+   if [ -z "${LISTFILE}" ]
+   then
+      LISTFILE="REPOS.release"
+   fi
+   [ -f "${LISTFILE}" ] || usage
+   if [ -z "${ROOT}" ]
+   then
+      ROOT="$(cd "$(dirname "${LISTFILE}")" && pwd)"
+   fi
+   case "${ROOT}" in
+      /*) ;;
+      *)  ROOT="$(cd "${ROOT}" && pwd)" ;;
+   esac
+}
+
+read_list()
+{
+   local line
+   REPOS=()
+   while IFS= read -r line
+   do
+      line="${line%%#*}"
+      line="$(printf '%s' "${line}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+      [ -z "${line}" ] && continue
+      line="${line%%[[:space:]]*}"
+      REPOS+=("${line}")
+   done < "${LISTFILE}"
+}
+
+# rewrite one config file; prints nothing, updates counters
+sweep_config()
+{
+   local cfg="$1" rel="$2"
+
+   local out
+   out="$(mktemp)" || return 1
+
+   local line f2 f7 def from to epochtag new changed_here org repo
+   changed_here=0
+
+   while IFS= read -r line || [ -n "${line}" ]
+   do
+      case "${line}" in
+         ''|'#'*) printf '%s\n' "${line}" >> "${out}"; continue ;;
+      esac
+
+      # cheap pre-filter: only lines that mention a "latest" channel at all
+      case "${line}" in
+         *latest*) ;;
+         *) printf '%s\n' "${line}" >> "${out}"; continue ;;
+      esac
+
+      f2="$(printf '%s' "${line}" | cut -d';' -f2)"
+      f7="$(printf '%s' "${line}" | cut -d';' -f7)"
+
+      case "${f2}" in
+         *NODETYPE:-clib*) printf '%s\n' "${line}" >> "${out}"; continue ;;
+      esac
+
+      # only the compatibility channels: bare "latest" or "latest-<digits>".
+      # latest-prerelease and explicit versions/branches are left alone.
+      def="$(tag_default "${f7}")"
+      case "${def}" in
+         latest|latest-[0-9]*) ;;
+         *) printf '%s\n' "${line}" >> "${out}"; continue ;;
+      esac
+
+      org=""; repo=""
+      if [[ "${line}" =~ github\.com/([^/;}]+)/([^/;}]+) ]]
+      then
+         org="${BASH_REMATCH[1]}"
+         repo="${BASH_REMATCH[2]%.git}"
+      else
+         printf '%s\n' "${line}" >> "${out}"; continue
+      fi
+
+      if [ -z "${EPOCHTAG[${org}/${repo}]:-}" ]
+      then
+         if is_mulle_org "${org}"
+         then
+            info "  skip ${rel}: mulle dep ${org}/${repo} not in release set"
+            SKIPPED=$(( SKIPPED + 1 ))
+         else
+            verb "  third-party ${rel}: ${org}/${repo} (left alone)"
+            THIRDPARTY=$(( THIRDPARTY + 1 ))
+         fi
+         printf '%s\n' "${line}" >> "${out}"; continue
+      fi
+
+      epochtag="${EPOCHTAG[${org}/${repo}]}"
+      if [ "${def}" = "${epochtag}" ]
+      then
+         printf '%s\n' "${line}" >> "${out}"; continue
+      fi
+
+      from=":-${def}}"
+      to=":-${epochtag}}"
+      new="${line//"${from}"/"${to}"}"
+
+      if [ "${new}" != "${line}" ]
+      then
+         printf '%s\n' "${new}" >> "${out}"
+         changed_here=1
+         CHANGED_LINES=$(( CHANGED_LINES + 1 ))
+         verb "  ${rel}: ${org}/${repo}  ${def} -> ${epochtag}"
+      else
+         printf '%s\n' "${line}" >> "${out}"
+      fi
+   done < "${cfg}"
+
+   if [ "${changed_here}" = "1" ]
+   then
+      CHANGED_FILES=$(( CHANGED_FILES + 1 ))
+      if [ "${DO_WRITE}" = "YES" ]
+      then
+         cp "${out}" "${cfg}"
+         info "  wrote ${rel}/.mulle/etc/sourcetree/config"
+      else
+         info "  (dry) ${rel}/.mulle/etc/sourcetree/config"
+         diff -u "${cfg}" "${out}" | sed 's/^/    /' || :
+      fi
+   fi
+   rm -f "${out}"
+}
+
+backfill_one()
+{
+   local rel="$1" dir="$2" epochtag="$3" src r
+   dir="${ROOT}/${rel}"
+
+   if git -C "${dir}" rev-parse -q --verify "refs/tags/${epochtag}" >/dev/null 2>&1
+   then
+      verb "  ${rel}: ${epochtag} already exists"
+      return 0
+   fi
+
+   if git -C "${dir}" rev-parse -q --verify "refs/tags/latest" >/dev/null 2>&1
+   then
+      src="refs/tags/latest"
+   elif git -C "${dir}" rev-parse -q --verify "refs/remotes/${REMOTE_NAME}/master" >/dev/null 2>&1
+   then
+      src="refs/remotes/${REMOTE_NAME}/master"
+   else
+      src="HEAD"
+   fi
+
+   info "  ${rel}: tag ${epochtag} -> ${src}"
+   if [ "${DO_WRITE}" = "YES" ]
+   then
+      git -C "${dir}" tag "${epochtag}" "${src}" || return 1
+   fi
+   BACKFILLED=$(( BACKFILLED + 1 ))
+
+   if [ "${DO_PUSH}" = "YES" -a "${DO_WRITE}" = "YES" ]
+   then
+      for r in "${REMOTE_NAME}" github
+      do
+         git -C "${dir}" rev-parse -q --verify "${r}" >/dev/null 2>&1 || continue
+         info "    push ${r} ${epochtag}"
+         git -C "${dir}" push -f "${r}" "${epochtag}" || :
+         PUSHED=$(( PUSHED + 1 ))
+      done
+   fi
+}
+
+main()
+{
+   parse_args "$@"
+   read_list
+
+   declare -A VERSION EPOCHTAG
+   local rel dir v cfg
+
+   for rel in "${REPOS[@]}"
+   do
+      dir="${ROOT}/${rel}"
+      [ -d "${dir}" ] || continue
+      v="$(read_version "${dir}")"
+      [ -n "${v}" ] || continue
+      VERSION["${rel}"]="${v}"
+      EPOCHTAG["${rel}"]="$(compat_tag "${v}")"
+   done
+
+   info "epoch sweep: ${LISTFILE} (${#VERSION[@]} versioned repos), root ${ROOT}"
+   [ "${DO_WRITE}" = "YES" ] && info "mode : WRITE" || info "mode : dry run"
+
+   # ---- config rewrite
+   info ""
+   info "epoch pin rewrite:"
+   for rel in "${REPOS[@]}"
+   do
+      repo_selected "${rel}" || continue
+      cfg="${ROOT}/${rel}/.mulle/etc/sourcetree/config"
+      [ -f "${cfg}" ] || continue
+      sweep_config "${cfg}" "${rel}"
+   done
+
+   # ---- tag backfill
+   if [ "${DO_BACKFILL}" = "YES" ]
+   then
+      info ""
+      info "tag backfill:"
+      for rel in "${REPOS[@]}"
+      do
+         repo_selected "${rel}" || continue
+         [ -n "${EPOCHTAG[${rel}]:-}" ] || continue
+         dir="${ROOT}/${rel}"
+         [ -d "${dir}/.git" ] || continue
+         backfill_one "${rel}" "${dir}" "${EPOCHTAG[${rel}]}"
+      done
+   fi
+
+   # ---- summary
+   info ""
+   info "config files changed : ${CHANGED_FILES}"
+   info "config lines changed : ${CHANGED_LINES}"
+   info "skipped (mulle, unknown) : ${SKIPPED}"
+   info "left alone (third-party) : ${THIRDPARTY}"
+   if [ "${DO_BACKFILL}" = "YES" ]
+   then
+      info "tags backfilled      : ${BACKFILLED}"
+      [ "${DO_PUSH}" = "YES" ] && info "tags pushed          : ${PUSHED}"
+   fi
+   if [ "${DO_WRITE}" != "YES" ]
+   then
+      info ""
+      info "dry run: re-run with --write (and --backfill-tags [--push]) to apply."
+   fi
+}
+
+main "$@"

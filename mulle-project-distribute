@@ -345,6 +345,36 @@ __environment_main()
       TAG=""
    fi
 
+   # compat channel tag ("the wire"): latest-<epoch>, derived from the version.
+   # It moves together with the 'latest' billboard tag, so if that is disabled
+   # the compat tag is disabled as well.
+   COMPAT_TAG=
+   case "${OPTION_LATEST_TAG}" in
+      ""|'NO')
+      ;;
+
+      *)
+         case "${OPTION_COMPAT_TAG:-DEFAULT}" in
+            'DEFAULT')
+               if project::version::r_compat_tag "${VERSION}"
+               then
+                  COMPAT_TAG="${RVAL}"
+               fi
+            ;;
+
+            "")
+               COMPAT_TAG=
+            ;;
+
+            *)
+               COMPAT_TAG="${OPTION_COMPAT_TAG}"
+            ;;
+         esac
+      ;;
+   esac
+
+   log_setting "COMPAT_TAG = ${COMPAT_TAG}"
+
    # git remote to push to, usually origin
    ORIGIN="${ORIGIN:-origin}"
 
@@ -406,6 +436,8 @@ main()
    local OPTION_DO_POST_RELEASE="DEFAULT"
    local OPTION_VERSION_TAG="YES"
    local OPTION_FORCE_PUSH="NO"
+   local OPTION_COMPAT_TAG="DEFAULT"
+   local COMPAT_TAG=
 
    source_file "${MULLE_PROJECT_LIBEXEC_DIR}/mulle-project-user-files-settings.sh" "$@"   || exit 1
 
@@ -471,6 +503,16 @@ main()
 
          --no-latest-tag)
             OPTION_LATEST_TAG=""
+         ;;
+
+         --compat-tag)
+            [ $# -eq 1 ] && fail "missing parameter for \"$1\""
+            shift
+            OPTION_COMPAT_TAG="$1"
+         ;;
+
+         --no-compat-tag)
+            OPTION_COMPAT_TAG=""
          ;;
 
          --push-formula|formula-push)
@@ -817,7 +859,8 @@ main()
                                 "${TAG}" \
                                 "${GITHUB}" \
                                 "${OPTION_LATEST_TAG}" \
-                                "${OPTION_FORCE_PUSH}" || ${exit_or_continue_if_dry_run} 1
+                                "${OPTION_FORCE_PUSH}" \
+                                "${COMPAT_TAG}" || ${exit_or_continue_if_dry_run} 1
 
       if [ "${VERIFY_ONLY}" != 'YES' ]
       then
@@ -828,7 +871,8 @@ main()
                             "${TAG}" \
                             "${GITHUB}" \
                             "${OPTION_LATEST_TAG}" \
-                            "${OPTION_FORCE_PUSH}" || ${exit_or_continue_if_dry_run} 1
+                            "${OPTION_FORCE_PUSH}" \
+                            "${COMPAT_TAG}" || ${exit_or_continue_if_dry_run} 1
       fi
    else
       log_fluff "No git release"
