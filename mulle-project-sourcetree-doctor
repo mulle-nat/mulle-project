@@ -137,6 +137,23 @@ r_doctor_default_value()
 }
 
 
+#
+# Is the given (already evaluated) tag a "latest" tag? That is the moving
+# billboard tag "latest" or one of its compatibility channel tags
+# ("latest-<epoch>", e.g. "latest-0.30" or "latest-4"). See
+# mulle-project-epoch-coherence for the scheme.
+#
+is_latest_tag()
+{
+   case "$1" in
+      latest|latest-*)
+         return 0
+      ;;
+   esac
+   return 1
+}
+
+
 __doctor_fix_archive_field()
 {
    log_entry "__doctor_fix_archive_field" "$@"
@@ -219,9 +236,9 @@ mulle-concurrent|MulleEOF|MulleWeb|MulleFoundation|MulleUI)
                      needs_fix='YES'
                   fi
                   
-                  if [ "${_evaledtag}" != "latest" ]
+                  if ! is_latest_tag "${_evaledtag}"
                   then
-                     doctor_log_info "${_address}" "${_address}: mulle GitHub org \"${user}\" uses tag '${_evaledtag}', not 'latest'"
+                     doctor_log_info "${_address}" "${_address}: mulle GitHub org \"${user}\" uses tag '${_evaledtag}', not 'latest' (or a 'latest-<epoch>' channel)"
                   fi
                   
                   case "${_evaledurl}" in
@@ -293,16 +310,22 @@ __doctor_archive_nodeline()
          case "${user}" in
             mulle-c|mulle-cc|mulle-gfx|mulle-objc|mulle-core|\
 mulle-concurrent|MulleEOF|MulleWeb|MulleFoundation|MulleUI)
-               # Use the actual upcaseid that was passed in
+               # Use the actual upcaseid that was passed in. Accept the
+               # moving "latest" tag as well as its compatibility channel
+               # tags ("latest-<epoch>", e.g. "latest-0.30" or "latest-4").
                expect="\${${upcaseid}_TAG:-latest}"
-               if [ "${_tag}" != "${expect}" ]
-               then
-                  doctor_log_info "${_address}" "${_address}: tag is \"${_tag}\" not \"${expect}\""
-                  if [ "${OPTION_FIX}" = 'YES' ]
-                  then
-                     __doctor_fix_archive_field "${_address}" "tag" "${upcaseid}" "latest"
-                  fi
-               fi
+               case "${_tag}" in
+                  "${expect}"|\$\{${upcaseid}_TAG:-latest-*\})
+                  ;;
+
+                  *)
+                     doctor_log_info "${_address}" "${_address}: tag is \"${_tag}\" not \"${expect}\""
+                     if [ "${OPTION_FIX}" = 'YES' ]
+                     then
+                        __doctor_fix_archive_field "${_address}" "tag" "${upcaseid}" "latest"
+                     fi
+                  ;;
+               esac
             ;;
          esac
       ;;

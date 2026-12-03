@@ -1,0 +1,1289 @@
+#! /usr/bin/env mulle-bash
+#! MULLE_BASHFUNCTIONS_VERSION=6.6.3
+# shellcheck shell=bash
+#
+#  mulle-project-header-comment
+#
+#  Copyright (c) 2026 Nat! - Mulle kybernetiK
+#  All rights reserved.
+#
+#  Redistribution and use in source and binary forms, with or without
+#  modification, are permitted provided that the following conditions are met:
+#
+#  Redistributions of source code must retain the above copyright notice, this
+#  list of conditions and the following disclaimer.
+#
+#  Redistributions in binary form must reproduce the above copyright notice,
+#  this list of conditions and the following disclaimer in the documentation
+#  and/or other materials provided with the distribution.
+#
+#  Neither the name of Mulle kybernetiK nor the names of its contributors
+#  may be used to endorse or promote products derived from this software
+#  without specific prior written permission.
+#
+#  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+#  AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+#  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+#  ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+#  LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+#  CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+#  SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+#  INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+#  CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+#  ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+#  POSSIBILITY OF SUCH DAMAGE.
+#
+
+[ "${TRACE}" = 'YES' -o "${MULLE_PROJECT_HEADER_COMMENT_TRACE}" = 'YES' ] && set -x && : "$0" "$@"
+
+MULLE_EXECUTABLE_VERSION="0.0.0"
+
+
+if [ -z "${MULLE_PROJECT_LIBEXEC_DIR}" ]
+then
+   r_get_libexec_dir "${MULLE_EXECUTABLE}" "mulle-project" "mulle-project-git.sh"
+   MULLE_PROJECT_LIBEXEC_DIR="${RVAL}"
+fi
+
+if [ -f "${MULLE_PROJECT_LIBEXEC_DIR}/mulle-project-git.sh" ]
+then
+   . "${MULLE_PROJECT_LIBEXEC_DIR}/mulle-project-git.sh"
+fi
+
+
+# ---------------------------------------------------------------------------
+# defaults
+# ---------------------------------------------------------------------------
+
+HC_COMMAND="audit"
+HC_LICENSE_FORCE=""
+HC_COPYRIGHT=""
+HC_COPYRIGHT_GIVEN="NO"
+HC_YEAR="`date +%Y`"
+HC_PROJECT_NAME=""
+HC_REPO_NAME=""
+HC_ORGANIZATION="${MULLE_PROJECT_ORGANIZATION:-Mulle kybernetiK}"
+HC_DRY_RUN="NO"
+HC_DIFF="NO"
+HC_REPOS_FILE=""
+HC_REPOS_DIR="${MULLE_OBJC_REPOS_DIR:-.}"
+HC_INCLUDE_SH="NO"
+HC_INCLUDE_TESTS="NO"
+HC_INCLUDE_GENERATED="NO"
+HC_FORCE="NO"
+HC_USE_GIT="NO"
+HC_EXCLUDES=()
+HC_SKIP_VENDORED="YES"
+HC_FORMAT="text"
+
+# Repositories that are entirely third-party (or handled elsewhere). Their
+# files keep their own license and are never touched.
+HC_SKIP_REPOS=(
+   mintomic
+   mulle-nanovg
+   mulle-quickjs
+   mulle-dlmalloc
+   mulle-aex-gl
+)
+HC_HEAD_LINES="100"
+HC_ISSUES=0
+HC_FILES=0
+HC_DIRS=()
+
+HC_SRC_RE='\.(c|h|m|mm|cc|cpp|cxx|hpp|hxx|inc|i|ii|pch)$'
+HC_SRC_RE_SH='\.(c|h|m|mm|cc|cpp|cxx|hpp|hxx|inc|i|ii|pch|sh|bash)$'
+
+
+# ---------------------------------------------------------------------------
+# usage
+# ---------------------------------------------------------------------------
+
+print_flags()
+{
+   echo "   -f, --force          : repair files even if they carry a foreign license"
+   echo "   --dry-run            : do not write, just report what would change"
+
+   options_technical_flags_usage " : "
+}
+
+
+usage()
+{
+   [ "$#" -ne 0 ] && log_error "$1"
+
+   cat <<EOF >&2
+Usage:
+   ${MULLE_USAGE_NAME} [command] [options] [directory ...]
+
+   Audit and repair copyright and license headers in source files.
+
+   The tool respects per-repository licensing. It derives the expected license
+   from the repository's own headers (falling back to its LICENSE/COPYING
+   file). Files that are missing a copyright statement and/or the license text
+   are reported; with the 'fix' command they are repaired. Files carrying a
+   different (vendored) license are reported but left untouched, unless
+   --force is given.
+
+   Generated files (src/reflect/*, *-version.h, MulleObjCDeps+*, include/import
+   boilerplate) and .inc data blobs are skipped.
+
+Commands:
+   audit                : report files with missing/incomplete headers (default)
+   check                : same as audit, but exits non-zero if anything is found
+   fix                  : add or repair headers (writes files)
+   licenses             : show the detected license per repository
+   print <family>       : print the canonical header text for a license family
+
+Options:
+   --license <family>   : force license family (bsd-3, bsd-2, mit, apache-2.0,
+                          zlib). Default: auto-detect per repository
+   --copyright <text>   : copyright holder line (may be repeated)
+   --year <year>        : copyright year (default: current year)
+   --project <name>     : project name for the header (default: repo basename)
+   --organization <n>   : organization name used in the license text
+   --repos-file <file>  : read org/repo entries (one per line) from file
+   --repos-dir <dir>    : base directory for --repos-file entries
+   --include-sh         : also process shell scripts
+   --include-tests      : also process test sources
+   --include-generated  : also process generated files
+   --use-git            : list files with git instead of mulle-sde (faster)
+   --exclude <pattern>  : skip repositories matching pattern (may be repeated)
+   --include-vendored   : also process vendored repos/files (default: skipped)
+   --format <text|csv>  : output format (default: text)
+
+Flags:
+EOF
+   print_flags | LC_ALL=C sort >&2
+
+   exit 1
+}
+
+
+# ---------------------------------------------------------------------------
+# license bodies
+# ---------------------------------------------------------------------------
+
+header_comment::normalize_family()
+{
+   case "$1" in
+      Apache*) echo "Apache" ;;
+      BSD-3*)  echo "BSD-3" ;;
+      BSD-2*)  echo "BSD-2" ;;
+      MIT)     echo "MIT" ;;
+      LGPL*)   echo "LGPL" ;;
+      GPL*)    echo "GPL" ;;
+      zlib)    echo "zlib" ;;
+      *)       echo "$1" ;;
+   esac
+}
+
+
+header_comment::license_family_to_key()
+{
+   case "$1" in
+      bsd-3|bsd3|BSD-3|bsd-3-clause) echo "bsd-3" ;;
+      bsd-2|bsd2|BSD-2|bsd-2-clause) echo "bsd-2" ;;
+      mit|MIT)                       echo "mit" ;;
+      apache|apache-2.0|Apache)      echo "apache-2.0" ;;
+      zlib)                          echo "zlib" ;;
+      *)                             echo "$1" ;;
+   esac
+}
+
+
+header_comment::license_body()
+{
+   local family="$1"
+
+   case "${family}" in
+      bsd-3|BSD-3)
+         cat <<'EOF'
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+Redistributions of source code must retain the above copyright notice, this
+list of conditions and the following disclaimer.
+
+Redistributions in binary form must reproduce the above copyright notice,
+this list of conditions and the following disclaimer in the documentation
+and/or other materials provided with the distribution.
+
+Neither the name of @ORGANIZATION@ nor the names of its contributors
+may be used to endorse or promote products derived from this software
+without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+EOF
+      ;;
+
+      bsd-2|BSD-2)
+         cat <<'EOF'
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+Redistributions of source code must retain the above copyright notice, this
+list of conditions and the following disclaimer.
+
+Redistributions in binary form must reproduce the above copyright notice,
+this list of conditions and the following disclaimer in the documentation
+and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+EOF
+      ;;
+
+      mit|MIT)
+         cat <<'EOF'
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+EOF
+      ;;
+
+      apache-2.0|Apache)
+         cat <<'EOF'
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+EOF
+      ;;
+
+      zlib)
+         cat <<'EOF'
+This software is provided 'as-is', without any express or implied
+warranty.  In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+EOF
+      ;;
+
+      *)
+         return 1
+      ;;
+   esac
+}
+
+
+# ---------------------------------------------------------------------------
+# comment styles
+# ---------------------------------------------------------------------------
+
+header_comment::comment_style()
+{
+   local f="$1"
+
+   case "${f}" in
+      *.sh|*.bash)
+         echo "hash"
+         return
+      ;;
+   esac
+
+   local first
+
+   first="`grep -m1 -E '[^[:space:]]' "${f}" 2>/dev/null`"
+   case "${first}" in
+      '/*'*)
+         echo "cblock"
+      ;;
+      *)
+         echo "c"
+      ;;
+   esac
+}
+
+
+header_comment::prefix_lines()
+{
+   local style="$1"
+   local prefix blank
+   local line
+
+   case "${style}" in
+      hash)   prefix='#   '; blank='#' ;;
+      cblock) prefix=' *  '; blank=' *' ;;
+      *)      prefix='//  '; blank='//' ;;
+   esac
+
+   while IFS= read -r line
+   do
+      if [ -z "${line}" ]
+      then
+         printf '%s\n' "${blank}"
+      else
+         printf '%s%s\n' "${prefix}" "${line}"
+      fi
+   done
+}
+
+
+header_comment::render_header()
+{
+   local style="${HC_STYLE}"
+   local blank
+   local sep=2
+
+   case "${style}" in
+      hash)   blank='#';  sep=1 ;;
+      cblock) blank=' *' ;;
+      *)      blank='//' ;;
+   esac
+
+   if [ "${style}" = "cblock" ]
+   then
+      printf '/*\n'
+   fi
+
+   printf '%s\n' "${blank}"
+
+   if [ "${style}" != "hash" ]
+   then
+      printf '%s\n' "${HC_FILENAME}" | header_comment::prefix_lines "${style}"
+      printf '%s\n' "${HC_PROJECT}"  | header_comment::prefix_lines "${style}"
+      printf '%s\n' "${blank}"
+   fi
+
+   printf '%s\n' "${HC_COPYRIGHT}"       | header_comment::prefix_lines "${style}"
+   printf '%s\n' "All rights reserved."  | header_comment::prefix_lines "${style}"
+
+   local i=0
+   while [ "${i}" -lt "${sep}" ]
+   do
+      printf '%s\n' "${blank}"
+      i=$((i + 1))
+   done
+
+   header_comment::license_body "${HC_LICENSE}" \
+      | sed "s/@ORGANIZATION@/${HC_ORGANIZATION}/g" \
+      | header_comment::prefix_lines "${style}"
+
+   printf '%s\n' "${blank}"
+
+   if [ "${style}" = "cblock" ]
+   then
+      printf ' */\n'
+   fi
+}
+
+
+header_comment::render_license_only()
+{
+   local style="${HC_STYLE}"
+   local blank
+
+   case "${style}" in
+      hash)   blank='#' ;;
+      cblock) blank=' *' ;;
+      *)      blank='//' ;;
+   esac
+
+   printf '%s\n' "${blank}"
+   header_comment::license_body "${HC_LICENSE}" \
+      | sed "s/@ORGANIZATION@/${HC_ORGANIZATION}/g" \
+      | header_comment::prefix_lines "${style}"
+}
+
+
+# ---------------------------------------------------------------------------
+# detection
+# ---------------------------------------------------------------------------
+
+header_comment::detect_family()
+{
+   local txt="$1"
+
+   if grep -qiE 'GNU LESSER GENERAL PUBLIC LICENSE' <<< "${txt}"; then echo "LGPL"; return; fi
+   if grep -qiE 'GNU GENERAL PUBLIC LICENSE' <<< "${txt}"; then echo "GPL"; return; fi
+   if grep -qiE 'Apache License' <<< "${txt}"; then echo "Apache"; return; fi
+   if grep -qiE "This software is provided 'as-is'" <<< "${txt}"; then echo "zlib"; return; fi
+   if grep -qiE 'Permission is hereby granted, free of charge' <<< "${txt}"; then echo "MIT"; return; fi
+
+   if grep -qiE 'Redistribution and use in source and binary forms' <<< "${txt}"
+   then
+      if grep -qiE 'Neither the name' <<< "${txt}"
+      then
+         echo "BSD-3"
+      else
+         echo "BSD-2"
+      fi
+      return
+   fi
+
+   if grep -qiE 'SPDX-License-Identifier:' <<< "${txt}"
+   then
+      header_comment::normalize_family "`grep -oiE 'SPDX-License-Identifier: [A-Za-z0-9.+-]+' <<< "${txt}" | head -1 | sed 's/.*: //'`"
+      return
+   fi
+
+   # short-form reference, e.g. "Distributed under the MIT license (see LICENSE)"
+   if grep -qiE 'distributed under|licensed under|released under|under the .{0,25}license|see (the )?(LICENSE|COPYING)|same as original|MIT License|BSD[ -].{0,12}License' <<< "${txt}"
+   then
+      if   grep -qiE 'MIT' <<< "${txt}"; then echo "MIT"
+      elif grep -qiE 'BSD' <<< "${txt}"; then echo "BSD-3"
+      elif grep -qiE 'Apache' <<< "${txt}"; then echo "Apache"
+      elif grep -qiE 'LGPL|Lesser General' <<< "${txt}"; then echo "LGPL"
+      elif grep -qiE 'GPL|General Public' <<< "${txt}"; then echo "GPL"
+      else echo "ref"
+      fi
+      return
+   fi
+
+   echo "none"
+}
+
+
+header_comment::repo_license_from_file()
+{
+   local d="$1"
+   local c
+   local f=""
+
+   for c in LICENSE COPYING LICENSE.txt COPYING.txt LICENSE.md COPYING.md
+   do
+      if [ -f "${d}/${c}" ]
+      then
+         f="${d}/${c}"
+         break
+      fi
+   done
+
+   if [ -z "${f}" ]
+   then
+      echo "none"
+      return
+   fi
+
+   header_comment::detect_family "`cat "${f}"`"
+}
+
+
+header_comment::repo_copyright()
+{
+   local d="$1"
+   local holder
+
+   holder="`grep -rhoE 'Copyright \(c\) [0-9]{4}[^*/]*' \
+              "${d}/src" "${d}"/*.h "${d}"/*.m "${d}"/*.c 2>/dev/null \
+           | sed -E 's/^Copyright \(c\) [0-9]{4}([[:space:]]*[-–,][[:space:]]*[0-9]{4})*[[:space:]]*[,;]?[[:space:]]*//' \
+           | sed -E 's/[[:space:]]*All rights reserved\.?[[:space:]]*$//' \
+           | sed -E 's/[[:space:]]+$//' \
+           | sed -E 's/[.]$//' \
+           | sort | uniq -c | sort -rn | head -1 \
+           | sed -E 's/^ *[0-9]+ *//'`"
+
+   if [ -z "${holder}" ]
+   then
+      holder="Nat! - Mulle kybernetiK"
+   fi
+
+   printf 'Copyright (c) %s %s.\n' "${HC_YEAR}" "${holder}"
+}
+
+
+header_comment::is_generated()
+{
+   local rel="$1"
+   local txt="$2"
+
+   case "${rel}" in
+      */reflect/*|reflect/*)
+         return 0
+      ;;
+   esac
+
+   case "`basename "${rel}"`" in
+      _*-versioncheck.h|_*-provide.h|_*-include.h|_*-include-private.h|\
+      _*-import.h|_*-import-private.h|_*-export.h|_*-export-private.h)
+         return 0
+      ;;
+      MulleObjCDeps+*)
+         return 0
+      ;;
+      *-version.h)
+         return 0
+      ;;
+   esac
+
+   grep -qiE 'will be regenerated|generated by mulle-project|do not edit' <<< "${txt}" && return 0
+   grep -qiE 'generated by the mulle-objc-developer' <<< "${txt}" && return 0
+   grep -qiE 'maintain this file with .?mulle-project-version' <<< "${txt}" && return 0
+   grep -qiE 'created with|xxd -i' <<< "${txt}" && return 0
+   grep -qiE '<\|[A-Z_]+\|>' <<< "${txt}" && return 0
+   grep -qiE 'central include file to keep dependencies out' <<< "${txt}" && return 0
+   grep -qiE 'central include file to not expose includes' <<< "${txt}" && return 0
+   grep -qiE 'include this files in public headers' <<< "${txt}" && return 0
+   grep -qiE 'import this files in public headers' <<< "${txt}" && return 0
+   grep -qiE 'import this files in sources' <<< "${txt}" && return 0
+
+   return 1
+}
+
+
+header_comment::is_data_blob()
+{
+   local f="$1"
+   local first
+
+   case "${f}" in
+      *.inc)
+         first="`grep -m1 -E '[^[:space:]]' "${f}" 2>/dev/null`"
+         first="${first#"${first%%[![:space:]]*}"}"
+         case "${first}" in
+            //*|/\**)
+               return 1
+            ;;
+            *)
+               return 0
+            ;;
+         esac
+      ;;
+   esac
+
+   return 1
+}
+
+
+header_comment::is_vendored_path()
+{
+   local rel="$1"
+
+   case "${rel}" in
+      *stb_image*|*stb_truetype*|*miniaudio*|*dlmalloc*|*nanosvg*|*glad.h|\
+      *d3d11_shaders*|*mnvg_bitcode*|*jsmn.h|*civetweb*|*uuid4*|*xxhash*|\
+      *http_parser*|*jeaiii*|*mulle-dtostr*|*/GLES2/*|*/GLES3/*|*/EGL/*|*/KHR/*)
+         return 0
+      ;;
+   esac
+
+   return 1
+}
+
+
+header_comment::list_sources()
+{
+   local d="$1"
+   local out=""
+
+   if [ "${HC_USE_GIT}" = "NO" ] && command -v mulle-sde >/dev/null 2>&1 && [ -d "${d}/.mulle" ]
+   then
+      out="` ( cd "${d}" && mulle-sde files --raw-files 2>/dev/null ) `"
+   fi
+
+   if [ -z "${out}" ]
+   then
+      out="`git -C "${d}" ls-files 2>/dev/null`"
+   fi
+
+   if [ -z "${out}" ]
+   then
+      out="`find "${d}" -type f 2>/dev/null \
+           | sed -e "s|^${d}/||" \
+           | grep -vE '^(\.git|\.mulle|build|build-|test|tests|\.graveyard)/'`"
+   fi
+
+   printf '%s\n' "${out}" | grep -E "${HC_SRC_RE}" | sort -u
+}
+
+
+# returns "start end copyrightline" for the leading comment block
+header_comment::analyze_block()
+{
+   local file="$1"
+   local style="$2"
+
+   awk -v style="${style}" '
+      BEGIN { start = 0; end = 0; cop = 0; n = 0 }
+      {
+         n++
+         if (n == 1 && $0 ~ /^#!/)
+            next
+         if ($0 ~ /^[[:space:]]*$/)
+            next
+
+         iscomment = 0
+         if (style == "hash")
+         {
+            if ($0 ~ /^[[:space:]]*#/)
+               iscomment = 1
+         }
+         else
+         {
+            if ($0 ~ /^[[:space:]]*(\/\/|\/\*|\*)/)
+               iscomment = 1
+         }
+
+         if (! iscomment)
+            exit
+
+         if (start == 0)
+            start = n
+         end = n
+         if (tolower($0) ~ /copyright/)
+            cop = n
+      }
+      END { print start, end, cop }
+   ' "${file}"
+}
+
+
+# ---------------------------------------------------------------------------
+# fixing
+# ---------------------------------------------------------------------------
+
+header_comment::fix_no_header()
+{
+   local file="$1"
+   local shebang="NO"
+
+   if head -1 "${file}" | grep -q '^#!'
+   then
+      shebang="YES"
+   fi
+
+   if [ "${shebang}" = "YES" ]
+   then
+      head -1 "${file}"
+   fi
+
+   header_comment::render_header
+   printf '\n'
+
+   if [ "${shebang}" = "YES" ]
+   then
+      tail -n +2 "${file}"
+   else
+      cat "${file}"
+   fi
+}
+
+
+header_comment::fix_partial()
+{
+   local file="$1"
+   local style="$2"
+   local status="$3"
+   local start end cop
+   local blank
+
+   read -r start end cop <<< "`header_comment::analyze_block "${file}" "${style}"`"
+
+   case "${style}" in
+      hash)   blank='#' ;;
+      cblock) blank=' *' ;;
+      *)      blank='//' ;;
+   esac
+
+   case "${status}" in
+      no-license)
+         if [ "${cop}" -gt 0 ]
+         then
+            head -n "${cop}" "${file}"
+            header_comment::render_license_only
+            tail -n +"$((cop + 1))" "${file}"
+         else
+            head -n "${end}" "${file}"
+            header_comment::render_license_only
+            tail -n +"$((end + 1))" "${file}"
+         fi
+      ;;
+
+      no-copyright)
+         printf '%s\n' "${blank}"
+         printf '%s\n' "${HC_COPYRIGHT}" | header_comment::prefix_lines "${style}"
+         printf '%s\n' "${blank}"
+         cat "${file}"
+      ;;
+   esac
+}
+
+
+header_comment::fix_replace()
+{
+   local file="$1"
+   local style="$2"
+   local start end cop
+   local shebang="NO"
+
+   read -r start end cop <<< "`header_comment::analyze_block "${file}" "${style}"`"
+
+   if head -1 "${file}" | grep -q '^#!'
+   then
+      shebang="YES"
+      head -1 "${file}"
+   fi
+
+   header_comment::render_header
+   printf '\n'
+
+   if [ "${end}" -gt 0 ]
+   then
+      tail -n +"$((end + 1))" "${file}"
+   else
+      if [ "${shebang}" = "YES" ]
+      then
+         tail -n +2 "${file}"
+      else
+         cat "${file}"
+      fi
+   fi
+}
+
+
+header_comment::fix_file()
+{
+   local d="$1"
+   local rel="$2"
+   local status="$3"
+   local family="$4"
+   local file="${d}/${rel}"
+   local style
+   local tmp
+
+   style="`header_comment::comment_style "${file}"`"
+
+   if ! header_comment::license_body "${family}" >/dev/null 2>&1
+   then
+      log_warning "No canonical header text for license '${family}', skipping ${rel}"
+      return
+   fi
+
+   HC_STYLE="${style}"
+   HC_FILENAME="`basename "${rel}"`"
+   HC_PROJECT="${HC_PROJECT_NAME:-${HC_REPO_NAME:-`basename "${d}"`}}"
+   HC_LICENSE="${family}"
+
+   if [ "${HC_COPYRIGHT_GIVEN}" = "NO" ]
+   then
+      HC_COPYRIGHT="`header_comment::repo_copyright "${d}"`"
+   fi
+
+   tmp="`mktemp "${TMPDIR:-/tmp}/mulle-header-comment.XXXXXX"`" || fail "can't create temp file"
+
+   case "${status}" in
+      no-header)
+         header_comment::fix_no_header "${file}" "${style}" > "${tmp}"
+      ;;
+      no-copyright|no-license)
+         header_comment::fix_partial "${file}" "${style}" "${status}" > "${tmp}"
+      ;;
+      replace)
+         header_comment::fix_replace "${file}" "${style}" > "${tmp}"
+      ;;
+   esac
+
+   if [ "${HC_DRY_RUN}" = "YES" ]
+   then
+      if [ "${HC_DIFF}" = "YES" ]
+      then
+         diff -u "${file}" "${tmp}" || true
+      fi
+      rm -f "${tmp}"
+   else
+      mv "${tmp}" "${file}"
+   fi
+}
+
+
+# ---------------------------------------------------------------------------
+# per repository processing
+# ---------------------------------------------------------------------------
+
+header_comment::report()
+{
+   local name="$1"
+   local rel="$2"
+   local status="$3"
+
+   HC_ISSUES=$((HC_ISSUES + 1))
+
+   if [ "${HC_FORMAT}" = "csv" ]
+   then
+      printf '%s,%s,%s\n' "${name}" "${rel}" "${status}"
+   else
+      printf '   %-24s %s\n' "${status}" "${rel}"
+   fi
+}
+
+
+header_comment::process_repo()
+{
+   local d="$1"
+   local name
+   local repo_lic
+   local files=()
+   local fams=()
+   local cops=()
+   local datas=()
+   local f txt fam cop isdata
+   local dom
+   local expected
+   local i status
+
+   [ -d "${d}" ] || return 0
+   if [ ! -d "${d}/.git" ] && [ ! -d "${d}/.mulle" ]
+   then
+      return 0
+   fi
+
+   local ex
+   for ex in ${HC_EXCLUDES[@]+"${HC_EXCLUDES[@]}"}
+   do
+      case "${d}" in
+         ${ex}|*/${ex}) return 0 ;;
+      esac
+   done
+
+   local real
+   real="` ( cd "${d}" 2>/dev/null && pwd ) `"
+   [ -z "${real}" ] && real="${d}"
+   r_basename "${real}"
+   name="${RVAL}"
+   HC_REPO_NAME="${name}"
+
+   if [ "${HC_SKIP_VENDORED}" = "YES" ]
+   then
+      local skip
+      for skip in "${HC_SKIP_REPOS[@]}"
+      do
+         [ "${name}" = "${skip}" ] && return 0
+      done
+   fi
+
+   repo_lic="`header_comment::repo_license_from_file "${d}"`"
+
+   while IFS= read -r f
+   do
+      [ -f "${d}/${f}" ] || continue
+
+      if [ "${HC_INCLUDE_TESTS}" = "NO" ]
+      then
+         case "${f}" in
+            test/*|tests/*|test-*/*|tests-*/*|*/test/*|*/tests/*|*/test-*/*|*/tests-*/*)
+               continue
+            ;;
+         esac
+      fi
+
+      txt="`head -n "${HC_HEAD_LINES}" "${d}/${f}"`"
+
+      if [ "${HC_INCLUDE_GENERATED}" = "NO" ] && header_comment::is_generated "${f}" "${txt}"
+      then
+         continue
+      fi
+
+      if [ "${HC_SKIP_VENDORED}" = "YES" ] && header_comment::is_vendored_path "${f}"
+      then
+         continue
+      fi
+
+      fam="`header_comment::detect_family "${txt}"`"
+      cop="no"
+      grep -qiE 'copyright' <<< "${txt}" && cop="yes"
+
+      isdata="no"
+      header_comment::is_data_blob "${d}/${f}" && isdata="yes"
+      [ "${isdata}" = "yes" ] && continue
+
+      files+=("${f}")
+      fams+=("${fam}")
+      cops+=("${cop}")
+      datas+=("${isdata}")
+   done < <(header_comment::list_sources "${d}")
+
+   if [ "${#files[@]}" -eq 0 ]
+   then
+      return 0
+   fi
+
+   # dominant family
+   dom=""
+   if [ "${#fams[@]}" -gt 0 ]
+   then
+      dom="`printf '%s\n' "${fams[@]}" | grep -vE '^(none|ref)$' | sort | uniq -c | sort -rn | awk 'NR==1{print $2}'`"
+   fi
+
+   if [ -z "${dom}" ] || [ "${dom}" = "none" ] || [ "${dom}" = "ref" ]
+   then
+      dom="${repo_lic}"
+   fi
+
+   if [ -z "${dom}" ] || [ "${dom}" = "none" ] || [ "${dom}" = "ref" ]
+   then
+      dom="BSD-3"
+   fi
+
+   expected="${HC_LICENSE_FORCE:-${dom}}"
+
+   if [ "${HC_COMMAND}" = "licenses" ]
+   then
+      printf '%-40s %-10s %s\n' "${name}" "${expected}" "${repo_lic}"
+      return 0
+   fi
+
+   local header_printed="NO"
+
+   for i in "${!files[@]}"
+   do
+      f="${files[$i]}"
+      fam="${fams[$i]}"
+      cop="${cops[$i]}"
+      status=""
+
+      if [ "${datas[$i]}" = "yes" ] && [ "${fam}" = "none" ] && [ "${cop}" = "no" ]
+      then
+         status="data"
+      elif [ "${fam}" = "none" ] && [ "${cop}" = "no" ]
+      then
+         status="no-header"
+      elif [ "${cop}" = "no" ]
+      then
+         status="no-copyright"
+      elif [ "${fam}" = "none" ]
+      then
+         status="no-license"
+      elif [ "${fam}" = "ref" ]
+      then
+         status=""
+      elif [ "${expected}" != "none" ] && [ "${fam}" != "${expected}" ]
+      then
+         status="other-license(${fam})"
+      fi
+
+      [ -z "${status}" ] && continue
+      [ "${status}" = "data" ] && continue
+
+      HC_FILES=$((HC_FILES + 1))
+
+      case "${HC_COMMAND}" in
+         audit|check)
+            if [ "${HC_FORMAT}" != "csv" ] && [ "${header_printed:-NO}" = "NO" ]
+            then
+               printf '%s:\n' "${name}"
+               header_printed="YES"
+            fi
+            header_comment::report "${name}" "${f}" "${status}"
+         ;;
+
+         fix)
+            case "${status}" in
+               no-header|no-copyright|no-license)
+                  if [ "${HC_FORMAT}" != "csv" ]
+                  then
+                     printf '%s: %s %s\n' "${name}" "${status}" "${f}"
+                  else
+                     printf '%s,%s,%s\n' "${name}" "${f}" "${status}"
+                  fi
+                  header_comment::fix_file "${d}" "${f}" "${status}" "${expected}"
+               ;;
+               other-license*)
+                  if [ "${HC_FORCE}" = "YES" ]
+                  then
+                     if [ "${HC_FORMAT}" != "csv" ]
+                     then
+                        printf '%s: force-repair %s\n' "${name}" "${f}"
+                     else
+                        printf '%s,%s,force-repair\n' "${name}" "${f}"
+                     fi
+                     header_comment::fix_file "${d}" "${f}" "replace" "${expected}"
+                  else
+                     if [ "${HC_FORMAT}" != "csv" ]
+                     then
+                        printf '%s: %s %s (skipped, use --force)\n' "${name}" "${status}" "${f}"
+                     else
+                        printf '%s,%s,%s\n' "${name}" "${f}" "${status}"
+                     fi
+                  fi
+               ;;
+            esac
+         ;;
+      esac
+   done
+}
+
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+
+main()
+{
+   local arg
+
+   while [ $# -ne 0 ]
+   do
+      arg="$1"
+
+      case "${arg}" in
+         -n|--dry-run)
+            HC_DRY_RUN="YES"
+            shift
+            continue
+         ;;
+
+         -f|--force)
+            HC_FORCE="YES"
+            shift
+            continue
+         ;;
+
+         --license)
+            HC_LICENSE_FORCE="`header_comment::license_family_to_key "$2"`"
+            shift 2
+            continue
+         ;;
+
+         --copyright)
+            if [ "${HC_COPYRIGHT_GIVEN}" = "NO" ]
+            then
+               HC_COPYRIGHT="$2"
+            else
+               HC_COPYRIGHT="${HC_COPYRIGHT}
+$2"
+            fi
+            HC_COPYRIGHT_GIVEN="YES"
+            shift 2
+            continue
+         ;;
+
+         --year)
+            HC_YEAR="$2"
+            shift 2
+            continue
+         ;;
+
+         --project)
+            HC_PROJECT_NAME="$2"
+            shift 2
+            continue
+         ;;
+
+         --organization)
+            HC_ORGANIZATION="$2"
+            shift 2
+            continue
+         ;;
+
+         --diff)
+            HC_DIFF="YES"
+            HC_DRY_RUN="YES"
+            shift
+            continue
+         ;;
+
+         --repos-file)
+            HC_REPOS_FILE="$2"
+            shift 2
+            continue
+         ;;
+
+         --repos-dir)
+            HC_REPOS_DIR="$2"
+            shift 2
+            continue
+         ;;
+
+         --include-sh)
+            HC_INCLUDE_SH="YES"
+            shift
+            continue
+         ;;
+
+         --include-tests)
+            HC_INCLUDE_TESTS="YES"
+            shift
+            continue
+         ;;
+
+         --include-generated)
+            HC_INCLUDE_GENERATED="YES"
+            shift
+            continue
+         ;;
+
+         --use-git)
+            HC_USE_GIT="YES"
+            shift
+            continue
+         ;;
+
+         --exclude)
+            HC_EXCLUDES+=("$2")
+            shift 2
+            continue
+         ;;
+
+         --include-vendored)
+            HC_SKIP_VENDORED="NO"
+            shift
+            continue
+         ;;
+
+         --format)
+            HC_FORMAT="$2"
+            shift 2
+            continue
+         ;;
+
+         -h*|--help|help)
+            usage
+         ;;
+
+         --version)
+            printf '%s\n' "${MULLE_EXECUTABLE_VERSION}"
+            exit 0
+         ;;
+
+         -*)
+            if options_technical_flags "${arg}"
+            then
+               shift
+               continue
+            fi
+            usage "Unknown flag \"${arg}\""
+         ;;
+
+         *)
+            case "${arg}" in
+               audit|check|fix|licenses|print)
+                  HC_COMMAND="${arg}"
+               ;;
+               *)
+                  HC_DIRS+=("${arg}")
+               ;;
+            esac
+         ;;
+      esac
+
+      shift
+   done
+
+   options_setup_trace "${MULLE_TRACE}" && set -x
+
+   [ "${MULLE_FLAG_EXEKUTOR_DRY_RUN}" = "YES" ] && HC_DRY_RUN="YES"
+
+   if [ "${HC_INCLUDE_SH}" = "YES" ]
+   then
+      HC_SRC_RE="${HC_SRC_RE_SH}"
+   fi
+
+   if [ "${HC_COMMAND}" = "print" ]
+   then
+      HC_STYLE="c"
+      HC_FILENAME="example.h"
+      HC_PROJECT="${HC_PROJECT_NAME:-example}"
+      HC_LICENSE="${HC_LICENSE_FORCE:-bsd-3}"
+      if [ "${HC_COPYRIGHT_GIVEN}" = "NO" ]
+      then
+         HC_COPYRIGHT="Copyright (c) ${HC_YEAR} Nat! - Mulle kybernetiK."
+      fi
+      header_comment::render_header
+      exit 0
+   fi
+
+   # collect repositories
+   if [ -n "${HC_REPOS_FILE}" ]
+   then
+      local line
+      while IFS= read -r line
+      do
+         case "${line}" in
+            ""|\#*) continue ;;
+         esac
+         line="${line%$'\r'}"
+         case "${line}" in
+            */*) HC_DIRS+=("${HC_REPOS_DIR}/${line}") ;;
+            *)   HC_DIRS+=("${HC_REPOS_DIR}/${line}") ;;
+         esac
+      done < "${HC_REPOS_FILE}"
+   fi
+
+   if [ "${#HC_DIRS[@]}" -eq 0 ]
+   then
+      HC_DIRS=(".")
+   fi
+
+   local d
+   for d in "${HC_DIRS[@]}"
+   do
+      header_comment::process_repo "${d}"
+   done
+
+   if [ "${HC_COMMAND}" = "licenses" ]
+   then
+      exit 0
+   fi
+
+   if [ "${HC_FORMAT}" != "csv" ]
+   then
+      printf '\n'
+      printf '%s: %d file(s) flagged\n' "${HC_COMMAND}" "${HC_FILES}"
+   fi
+
+   case "${HC_COMMAND}" in
+      audit)
+         exit 0
+      ;;
+      check)
+         [ "${HC_FILES}" -gt 0 ] && exit 1
+         exit 0
+      ;;
+      fix)
+         exit 0
+      ;;
+   esac
+}
+
+main "$@"

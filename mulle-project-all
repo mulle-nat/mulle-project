@@ -1256,6 +1256,14 @@ main()
       fail "Specify --start-with or --skip-past but not both"
    fi
 
+   # Without a command there is nothing to execute. Complain once here,
+   # instead of failing once per repository in the loop further down.
+   # --print and --sublime only inspect/generate, so they need no command.
+   if [ $# -eq 0 -a -z "${OPTION_PRINT}" -a -z "${OPTION_SUBLIME}" ]
+   then
+      fail "No command to execute"
+   fi
+
    local repos
 
    r_repos_contents "${OPTION_REPOSFILE:-REPOS}" \

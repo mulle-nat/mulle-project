@@ -45,6 +45,7 @@ mulle-project-github-rerun-workflow
 mulle-project-github-status
 mulle-project-git-prerelease
 mulle-project-git-submodules
+mulle-project-header-comment
 mulle-project-infer-c
 mulle-project-init
 mulle-project-local-travis

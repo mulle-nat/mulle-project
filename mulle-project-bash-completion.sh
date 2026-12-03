@@ -46,6 +46,7 @@ _mulle_project_complete()
         "github-description"
         "github-rerun-workflow"
         "github-status"
+        "header-comment"
         "infer-c"
         "init"
         "local-travis"
