@@ -110,6 +110,10 @@ read_version()
       v="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' \
               "${dir}/clib.json" | head -1)"
    fi
+   if [ -z "${v}" ]
+   then
+      v="$(cd "${dir}" && mulle-project-version -s 2> /dev/null | head -1)"
+   fi
    printf '%s' "${v}"
 }
 
