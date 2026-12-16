@@ -1,28 +1,26 @@
-## 4.6.1
-
-feature: add `--rm` flag to mulle-gitignore to remove ignore entries
-
-* `mulle-gitignore` now accepts `-r`/`--rm` to remove matching entries from `.gitignore` instead of adding them, handling both plain and `!`-prefixed patterns as well as directory/slash variants
-* `mulle-project-ci-settings` now sorts dependency source lines by address, keeping generated scope output stable and preventing spurious churn when nested sourcetree configs are rewritten
+### 4.6.1
 
 
-* dropped `amalgamate-sources.sh`, superseded by newer tooling
-* removed outdated `README-RELEASENOTES.md` instructions
 
 
-feature: verify sourcetree database before generating CI settings
 
-* mulle-project-ci-settings now validates the sourcetree database before writing and repairs it automatically, refusing to emit an incomplete dependency listing; adds --fix/--no-fix and --fetch/--no-fetch flags
-* mulle-project-sourcetree-doctor can now repair archive nodetype/url/tag wrappings with --fix and handles branch wrapping and empty defaults more reliably
-* mulle-project-version adds four-number "custom" version support, including tag detection and a new "custom" result from `diff`
-* mulle-project-version refuses to overwrite structured files when no version key is supplied, preventing accidental truncation
-* mulle-project-commit `--only-amend` now fails immediately when an amend is impossible, while `--safe-amend` amends only unpushed/untagged, non-merge commits
-* mulle-project-version-extensions resolves the enclosing `*-developer` project instead of trusting mulle-env, which could report an umbrella project
-* **BREAKING** mulle-project-travis-ci-prerelease has been removed
+feature: add mulle-project-header-comment to audit and repair source headers
+
+* new `mulle-project-header-comment` tool audits and repairs copyright and license headers across repositories
+* auto-detects the license family per repository (BSD-3, BSD-2, MIT, Apache-2.0, zlib) from existing headers, falling back to LICENSE/COPYING
+* commands `audit`, `check`, `fix`, `licenses` and `print`; supports `--dry-run`/`--diff`, `--force`, `--format csv` and per-repo overrides
+* skips generated files, data blobs, tests and vendored sources by default, leaving foreign-licensed files untouched unless forced
+* `mulle-project-sourcetree-doctor` now accepts `latest-`<epoch>`` channel tags (e.g. `latest-0.30`, `latest-4`) as valid "latest" tags
+* `mulle-project-all` now fails immediately with "No command to execute" when invoked without a command
 
 
-* properly use `MULLE_SDE_REFLECT_DIR` in created file paths
 
+
+  channel is coherent across the release set
+
+
+
+feature: add --previous-release-tag to mulle-project-release-entry
 
 ### 4.5.2
 
