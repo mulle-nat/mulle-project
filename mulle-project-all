@@ -622,7 +622,19 @@ project_it()
          old="${TEST_NAME}"
          .foreachpath test in ${tests}
          .do
-            if [ -d "${project}/${test}" ]
+            if [ -e "${project}/${test}/no-mulle-test" -o -e "${project}/${test}/.no-mulle-test" ]
+            then
+               #
+               # A "no-mulle-test" sentinel declares that the directory holds no
+               # mulle-test tests (test::run::_scan_directory in
+               # mulle-test-run.sh skips it for the same reason). Such a
+               # project runs its tests another way, e.g. plain CTest, and has
+               # no mulle-sde test environment. Running the command there would
+               # fail with "Test directory test is missing", so skip it the way
+               # mulle-test does.
+               #
+               log_info "${C_RESET_BOLD}${project}/${test}${C_RESET} skipped (no-mulle-test sentinel)"
+            elif [ -d "${project}/${test}" ]
             then
                TEST_NAME="${test}"
 
