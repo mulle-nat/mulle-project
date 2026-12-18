@@ -105,8 +105,8 @@ mulle-project-distribute -v -n -lx --taps-location ~/taps --publisher  --tap ''
 > the `--taps-location` option.
 >
 > Here is an example if the taps are located elsewhere. If your taps path is
-> `/home/nat/mulle-kybernetik/taps/project-software`
-> then `--taps-location` is the parent directory `/home/nat/mulle-kybernetik/taps`.
+> `~/mulle-kybernetik/taps/project-software`
+> then `--taps-location` is the parent directory `~/mulle-kybernetik/taps`.
 > and `--tap` is `mulle-kybernetik`
 
 

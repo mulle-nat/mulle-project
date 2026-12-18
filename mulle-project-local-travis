@@ -49,9 +49,9 @@ Usage:
 
 Example:
    Run with MULLE_FETCH_SEARCH_PATH expose (readonly) to docker,
-   install current mulle-sde from "/home/src/srcS":
+   install current mulle-sde from "$HOME/srcS":
 
-   mulle-project-local-travis -e --sde /home/src/srcS
+   mulle-project-local-travis -e --sde $HOME/srcS
 
 Flags:
 EOF

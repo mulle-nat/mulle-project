@@ -13,7 +13,7 @@
 #
 MULLE_EXECUTABLE_VERSION="0.0.0"
 
-MULLE_KYBERNETIK_GITOLITE="${MULLE_KYBERNETIK_GITOLITE:-"/home/src/srcM/gitolite-admin"}"
+MULLE_KYBERNETIK_GITOLITE="${MULLE_KYBERNETIK_GITOLITE:-"${HOME}/srcM/gitolite-admin"}"
 
 
 new_repo::print_flags()
