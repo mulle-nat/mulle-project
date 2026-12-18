@@ -384,6 +384,101 @@ check_readme_freshness()
 }
 
 
+#
+# Machine-local absolute paths in tracked files must never ship: they work only
+# on the author's machine and break CI (the 0.40.0 release shipped 600+ of them).
+# The release gate enforces the same rule independently (gate-audit.sh,
+# subcommand scan-content), so keep the allowlists in sync.
+#
+check_host_paths()
+{
+   local path_re
+   local offending line rest file lineno text token component
+   local count
+
+   path_re="(^|[^[:alnum:]_.}-])/((home|Users)|mnt/[a-z]/Users)/[^[:space:]\"'\`<>|;&,)}]+"
+
+   offending="`git grep -I -n -e '/home/' -e '/Users/' HEAD -- 2>/dev/null`"
+   if [ -z "${offending}" ]
+   then
+      log_verbose "No machine-local paths in tracked files"
+      return
+   fi
+
+   count=0
+   while IFS= read -r line
+   do
+      case "${line}" in
+         HEAD:*) ;;
+         *) continue ;;
+      esac
+
+      rest="${line#HEAD:}"
+      file="${rest%%:*}"
+      rest="${rest#*:}"
+      lineno="${rest%%:*}"
+      text="${rest#*:}"
+
+      while IFS= read -r token
+      do
+         [ -z "${token}" ] && continue
+         token="`printf '%s' "${token}" | sed -E -e 's#^.*/((home|Users)|mnt/[a-z]/Users)/#/\\1/#' -e 's/[.:;!?]*$//'`"
+         case "${token}" in
+            /home/*|/Users/*|/mnt/[a-z]/Users/*) ;;
+            *) continue ;;
+         esac
+
+         # the documented ellipsis, not a path
+         case "${token}" in
+            */home/...|*/Users/...|*/home/.../*|*/Users/.../*)
+               continue
+            ;;
+         esac
+
+         case "${token}" in
+            /mnt/[a-z]/Users/*)
+               component="${token#/mnt/}"
+               component="${component#*/Users/}"
+               component="${component%%/*}"
+            ;;
+            *)
+               component="${token#/}"
+               component="${component#*/}"
+               component="${component%%/*}"
+            ;;
+         esac
+
+         case "${component}" in
+            me|user|users|runner|travis|username|example|you|someone|somebody|name|\
+            yourname|your-name|your_name|foo|bar|bob|alice|jane|john|someone-else)
+               continue
+            ;;
+            '$'*|'{'*|'%'*|'<'*|'@'*|'*'*|'...')
+               continue
+            ;;
+         esac
+
+         case "${token}" in
+            /Users/Shared/*)
+               continue
+            ;;
+         esac
+
+         count=$((count + 1))
+         if [ ${count} -le 20 ]
+         then
+            printf "%s:%s: %s\n" "${file}" "${lineno}" "${token}"
+         fi
+      done <<< "`printf '%s\n' "${text}" | grep -oE "${path_re}"`"
+   done <<< "${offending}"
+
+   if [ ${count} -ne 0 ]
+   then
+      fail "Machine-local absolute path(s) in tracked files (${count}). These exist only on this machine and break CI. Use a portable placeholder or delete the artifact."
+   fi
+}
+
+
 check_graveyard()
 {
    if [ ! -d ".graveyard" ]
@@ -450,6 +545,8 @@ main()
    check_current_branch
    log_verbose "Diagnose git status"
    check_git_status
+   log_verbose "Diagnose host paths"
+   check_host_paths
    log_verbose "Diagnose graveyard"
    check_graveyard
    log_verbose "Diagnose sourcetree"
